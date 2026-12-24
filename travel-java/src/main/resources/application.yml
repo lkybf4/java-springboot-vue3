@@ -71,6 +71,8 @@ llm:
   #最大工具调用轮数（防死循环） 可在部署测试时更改最大工具调用次数。
   # 生成随机性：行程推荐要稳定结构、对话允许发散，0.7 为通用折中（稳健性轮从代码常量入配置）
   temperature: ${TRAVEL_LLM_TEMPERATURE:0.7}
+  # 默认关闭思考模式：当前消息表只回放正文，开启思考模式需额外持久化 reasoning_content
+  enable-thinking: ${TRAVEL_LLM_ENABLE_THINKING:false}
 
 chat:
   # 会话容量与单会话轮数上限（契约 §3.1；系统提示词里的告知数字由这两项注入）

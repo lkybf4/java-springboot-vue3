@@ -222,7 +222,8 @@ public class ChatService {
             }
             messageService.saveToolRound(conversationId, result.content(),
                     objectMapper.writeValueAsString(result.toolCalls()), toolMessages);
-            messages.add(LLMClient.Msg.assistantWithToolCalls(result.content(), result.toolCalls()));
+            messages.add(LLMClient.Msg.assistantWithToolCalls(result.content(),
+                    result.reasoningContent(), result.toolCalls()));
             messages.addAll(toolResultMsgs);
         }
 

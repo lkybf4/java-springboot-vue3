@@ -44,6 +44,8 @@ public class LLMClient {
     private final ObjectMapper objectMapper;
     @org.springframework.beans.factory.annotation.Value("${llm.temperature:0.7}")
     private double temperature;
+    @org.springframework.beans.factory.annotation.Value("${llm.enable-thinking:false}")
+    private boolean enableThinking;
 
     private final OkHttpClient client;
 
@@ -67,13 +69,25 @@ public class LLMClient {
     // ---------- 消息/工具的数据结构（序列化为 OpenAI 协议格式） ----------
 
     /** 一条对话消息；toolCallId 与 toolCallsJson 用于 tool / assistant 工具消息 */
-    public record Msg(String role, String content, String toolCallId, List<ToolCallReq> toolCalls) {
+    public record Msg(String role, String content, String toolCallId, List<ToolCallReq> toolCalls,
+                      String reasoningContent) {
+        /** 保留旧的四参数构造方式，普通历史消息不带思考内容。 */
+        public Msg(String role, String content, String toolCallId, List<ToolCallReq> toolCalls) {
+            this(role, content, toolCallId, toolCalls, null);
+        }
+
         public static Msg of(String role, String content) {
             return new Msg(role, content, null, null);
         }
 
         public static Msg assistantWithToolCalls(String content, List<ToolCallReq> toolCalls) {
-            return new Msg("assistant", content == null ? "" : content, null, toolCalls);
+            return assistantWithToolCalls(content, null, toolCalls);
+        }
+
+        public static Msg assistantWithToolCalls(String content, String reasoningContent,
+                                                 List<ToolCallReq> toolCalls) {
+            return new Msg("assistant", content == null ? "" : content, null, toolCalls,
+                    reasoningContent);
         }
 
         public static Msg toolResult(String toolCallId, String content) {
@@ -95,7 +109,12 @@ public class LLMClient {
     }
 
     /** 一次流式调用的最终结果 */
-    public record StreamResult(String content, String finishReason, List<ToolCallReq> toolCalls) {
+    public record StreamResult(String content, String finishReason, List<ToolCallReq> toolCalls,
+                               String reasoningContent) {
+        /** 兼容不需要回传 reasoning_content 的旧调用方和测试桩。 */
+        public StreamResult(String content, String finishReason, List<ToolCallReq> toolCalls) {
+            this(content, finishReason, toolCalls, null);
+        }
     }
 
     /** 取消句柄：SSE 断连时由回调线程调用 cancel()，中断阻塞中的上游读取（静态嵌套类，无需外部实例） */
@@ -150,6 +169,9 @@ public class LLMClient {
         handle.bind(call);
 
         StringBuilder content = new StringBuilder();
+        // DeepSeek 思考模式要求带 tools 的后续请求完整回传上一轮 reasoning_content，
+        // 否则工具执行后的下一轮请求会被上游以 400 拒绝。
+        StringBuilder reasoningContent = new StringBuilder();
         // 流式 tool_calls 按 index 分片：缓存每个分片的 id/name/arguments 增量
         Map<Integer, StringBuilder> argBuf = new LinkedHashMap<>();
         Map<Integer, String> idBuf = new LinkedHashMap<>();
@@ -186,6 +208,10 @@ public class LLMClient {
                         content.append(deltaContent);
                         onDelta.accept(deltaContent);
                     }
+                    String deltaReasoning = delta.path("reasoning_content").asText("");
+                    if (!deltaReasoning.isEmpty()) {
+                        reasoningContent.append(deltaReasoning);
+                    }
                     for (JsonNode tc : delta.path("tool_calls")) {
                         // 调试日志：不同模型流式 tool_calls 分片格式有差异，留档便于排查
                         log.debug("tool_call 增量分片：{}", tc);
@@ -213,7 +239,8 @@ public class LLMClient {
             if (handle.isCancelled()) {
                 // 主动取消：调用方已不关心结果，静默返回当前已有的部分内容
                 log.info("LLM 流式读取被取消（客户端已断开）");
-                return new StreamResult(content.toString(), "cancelled", List.of());
+                return new StreamResult(content.toString(), "cancelled", List.of(),
+                        reasoningContent.toString());
             }
             throw e;
         }
@@ -225,7 +252,8 @@ public class LLMClient {
         }
         log.debug("tool_calls 组装结果：idBuf={} nameBuf={} argBuf大小={}", idBuf, nameBuf, argBuf.size());
         log.info("LLM 流式结束 finish={} contentLen={} toolCalls={}", finishReason[0], content.length(), toolCalls.size());
-        return new StreamResult(content.toString(), finishReason[0], toolCalls);
+        return new StreamResult(content.toString(), finishReason[0], toolCalls,
+                reasoningContent.toString());
     }
 
     // ---------- 内部 ----------
@@ -239,6 +267,9 @@ public class LLMClient {
             pm.put("role", m.role() == null ? null : m.role().toLowerCase(java.util.Locale.ROOT));
             if (m.content() != null) {
                 pm.put("content", m.content());
+            }
+            if (m.reasoningContent() != null && !m.reasoningContent().isEmpty()) {
+                pm.put("reasoning_content", m.reasoningContent());
             }
             if (m.toolCalls() != null && !m.toolCalls().isEmpty()) {
                 List<Map<String, Object>> tcs = new ArrayList<>();
@@ -258,6 +289,10 @@ public class LLMClient {
         body.put("messages", protocolMessages);
         body.put("stream", stream);
         body.put("temperature", temperature);
+        // 工具历史只保存正文与工具轨迹，没有持久化最终回答的 reasoning_content。
+        // 默认关闭思考模式，避免下一轮回放历史时因缺少 reasoning_content 被上游拒绝。
+        // 需要思考模式时可显式打开，并确保调用方持久化/回放完整 reasoning_content。
+        body.put("enable_thinking", enableThinking);
         if (tools != null && !tools.isEmpty()) {
             body.put("tools", tools.stream().map(ToolDef::toProtocol).toList());
         }
